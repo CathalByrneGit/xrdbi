@@ -15,7 +15,10 @@ xarray work runs elsewhere:
   validated selections and returns Arrow.
 
 All three returned results `identical()` to plain reticulate for every query
-tested. This issue proposes making the transport a pluggable layer, and
+tested, including against the ARCO ERA5 zarr store on Google Cloud. I've
+also packaged the mirai and nanonext pieces as a small companion
+package, xrdbi.remote, with tests, to show what the proposal looks like
+in practice. This issue proposes making the transport a pluggable layer, and
 asks whether that layer belongs inside xrdbi or in a companion package.
 
 ## Evidence: mirai, with no change to xrdbi
@@ -47,6 +50,20 @@ What the numbers show:
   close to the store).
 - `xr_chunks()` turned out to be a useful partitioner: plan on a
   daemon, run blocks of chunks, then bind with `vctrs::vec_rbind()`.
+
+On ERA5 in the cloud (a 48-hour box over Tasmania: 48 chunk fetches of
+2.3 MB each, 17,136 rows back):
+
+| | time |
+|---|---|
+| in session | 0.41 s |
+| in session, zarr `async.concurrency` = 40 | 0.29 s |
+| mirai n = 4 | 0.23 s |
+
+zarr 3 already fetches chunks concurrently inside one process, so
+daemons give a modest 1.8× here. The gain levels off at about 490 MB/s.
+Bigger wins need heavier per-chunk work, or daemons placed next to the
+data.
 
 ## Evidence: mizu (R host, Python peer, shared memory)
 
@@ -104,9 +121,14 @@ Small requests take 7–30 ms. Two lessons:
   coordinate per row, so shipping arrays and building rows on the
   client, as xrdbi already does in-session, is 8× smaller and 3×
   faster. That makes `arrays(selection)` the right transport primitive.
-- **One server process handles one request at a time,** because it runs
-  R's event loop. mirai workers behind a nanonext front end is the
-  natural combination.
+- **One server process can't read concurrently by itself.** Putting
+  mirai workers behind the nanonext front end fixes that. In the
+  companion package, 4 concurrent ERA5 requests are 2× faster with 4
+  daemons (0.77 s to 0.38 s), and a single request costs the same as in
+  session (0.18 s vs 0.20 s).
+- **Large local responses still queue** in the single front-end
+  process, so concurrency pays off where reading dominates, not where
+  moving bytes does.
 
 ## Proposal
 
@@ -219,19 +241,32 @@ There are two options:
 I lean towards (b): xrdbi keeps one hard dependency on reticulate and
 exports the array-to-rows renderer plus the guard.
 
+A working draft of (b) is in `xrdbi.remote/` on the experiment branch:
+
+- `xr_pool()`, `xr_pool_query()` and `xr_pool_split()`: daemons that
+  open their connection lazily from a spec carried by every task, so
+  there is no setup step and reconnects need no special handling;
+- `xr_serve()`: a nanonext front end over the pool, with a registry,
+  validation and per-dataset guards;
+- `xr_remote_get()`: the client.
+
+Its only workaround for missing upstream pieces is a copy of the
+arrays-to-rows renderer.
+
 ## Next steps (if there's interest)
 
 1. Export or refactor the array-to-rows renderer so it can consume
    arrays from any source.
-2. Write a mirai transport as a thin wrapper: a pool, setup and
-   reconnect, and chunk-split fetch.
+2. Review the mirai transport, already drafted in xrdbi.remote: a pool,
+   lazy per-daemon connections, and chunk-split fetch and reduce.
 3. Write a mizu transport: a pymizu worker and a `mizu_pool()` for
    parallel reads.
-4. Grow the nanonext prototype into an NNG/HTTP transport:
-   - `/arrays` as the default response;
-   - mirai workers behind it;
+4. The NNG/HTTP transport, drafted in xrdbi.remote with `/arrays` as
+   the default response and mirai workers behind it, still needs:
    - quotas and timeouts;
-   - dplyr compiling to the JSON spec.
+   - dplyr compiling to the JSON spec;
+   - a DBI driver over the client, so `dbConnect(xr_remote_driver(), url)`
+     works.
 
    Compare it with being an xpublish client.
 

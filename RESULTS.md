@@ -4,8 +4,10 @@ Can xrdbi queries run somewhere other than the main R session, with the
 DBI interface unchanged? On one machine, yes. Three prototypes returned
 results `identical()` to plain reticulate for every query tested:
 **mirai** daemons, **mizu** shared memory, and a **nanonext** HTTP server
-that takes structured, validated requests. xrdbi's package code was not
-modified.
+that takes structured, validated requests. The same held against cloud
+data (ERA5 zarr on Google Cloud). The mirai and nanonext pieces are now
+a small companion package, [`xrdbi.remote/`](xrdbi.remote/), with 47
+passing tests. xrdbi's package code was not modified.
 
 ## Setup
 
@@ -14,7 +16,7 @@ modified.
 | Machine | 4 vCPU Intel Xeon @ 2.30 GHz, 15 GB RAM, Ubuntu 24.04 (cloud container) |
 | R | 4.3.3 |
 | R packages | xrdbi 0.0.1.9038 (commit `b0a5157`), DBI 1.3.0, dplyr 1.2.1, reticulate 1.47.0, mirai 2.7.4, nanonext 1.10.4, mizu 0.1.1, vctrs 0.7.3, nanoarrow 0.9.0, later 1.4.8, jsonlite 2.0.0, processx 3.10.0 |
-| Python | 3.13.18; xarray 2026.9.0, netCDF4 1.7.5.1.post1, numpy 2.5.3, pandas 3.0.5, pymizu 0.1.1, pyarrow 26.0.1 |
+| Python | 3.13.18; xarray 2026.9.0, netCDF4 1.7.5.1.post1, numpy 2.5.3, pandas 3.0.5, pymizu 0.1.1, pyarrow 26.0.1, zarr 3.4.2, gcsfs 2026.10.1 |
 | Python env | system Python, `RETICULATE_PYTHON=/usr/local/bin/python3` in `~/.Renviron` (so each daemon picks up the same interpreter) |
 
 ### Data and queries
@@ -42,6 +44,8 @@ Rscript baseline.R            # writes data/baseline.rds (the reference results)
 Rscript mirai.R               # n = 1, 2, 4 daemons; checks identical() against the baseline
 Rscript mizu/client.R         # one pymizu peer; checks identical() against the baseline
 Rscript nanonext/client.R     # starts nanonext/server.R (HTTP, then HTTPS) and queries it
+Rscript cloud.R               # ERA5 on Google Cloud: in session vs mirai n = 1, 2, 4, 8 (~4 GB download)
+R CMD INSTALL ../xrdbi.remote && Rscript remote_bench.R   # the package: pool, server, cloud server (~2 GB)
 ```
 
 ## Timings
@@ -351,6 +355,123 @@ Accepting `tail` (arbitrary method chains) or dplyr-compiled
 statements over the network would break the rule. dplyr would need to
 compile to the JSON spec instead.
 
+## Cloud: ARCO ERA5 zarr on Google Cloud
+
+`proto/cloud.R` reads the public ERA5 store anonymously. This is the
+same store as xrdbi's README example: 1,323,648 hourly global chunks
+of 2.3 MB each, compressed with blosc/lz4. The test reads a box over
+Tasmania for 48 hours of 2020. That is 48 chunk fetches (112 MB) for
+only 17,136 rows, so the work is all reading.
+
+| 48-hour box, median of 5 | time |
+|---|---|
+| in session, zarr default (10 chunk fetches in flight) | 0.41 s |
+| in session, `zarr.config` `async.concurrency` = 40 | 0.29 s |
+| mirai n = 1 / 2 / 4 / 8, split by `xr_chunks()` | 0.41 / 0.25 / 0.23 / 0.24 s |
+| one global hour (1M rows, 1 chunk): in session vs mirai | 0.08 vs 0.14 s |
+
+All 13 results were `identical()` to in session, including the split
+rows, the reductions and the single hour.
+
+**What this means:**
+
+- **Parallel reading already happens inside one process.** zarr 3
+  fetches chunks asynchronously, 10 at a time by default, so in-session
+  xrdbi was not reading chunks one by one. I had predicted daemons would
+  help considerably here; the gain is real but modest, about 1.8×.
+- **Tuning one setting gets part of the way.** Raising zarr's
+  concurrency to 40 in a single session gives 1.4×.
+- **The gain stops at about 4 daemons,** at roughly 490 MB/s of
+  compressed chunks. That is the container's network or decompression
+  limit, not mirai's.
+- **Where daemons should help more** (not measured here): decoding or
+  compute heavy enough to keep one Python process busy, a store that
+  throttles per connection, or daemons running in the cloud region next
+  to the data.
+- Daemon startup is slower against the cloud (3.5–6.8 s): each daemon
+  opens the store's metadata itself.
+
+## The companion package: xrdbi.remote
+
+[`xrdbi.remote/`](xrdbi.remote/) turns the mirai and nanonext prototypes
+into a package. See its README for usage.
+
+- **`xr_pool()`, `xr_pool_query()`, `xr_pool_split()`**: daemons with
+  their own connections.
+  - Every task carries the connection spec, and a daemon opens the
+    connection lazily and caches it in the package namespace, which
+    survives mirai's cleanup between tasks. This fixes the "worker
+    state" gotchas: no `everywhere()` step is needed, and a daemon that
+    restarts or joins later just works.
+  - The split plans block boundaries from `xr_chunks()`'s per-chunk
+    `selected` counts. `xr_chunks()` reports store positions, not
+    positions within the selection, so they are converted.
+  - The guard covers the whole selection when rows come back, and each
+    block when they are reduced on the daemons.
+- **`xr_serve()`**: the nanonext front end over a pool, serving a
+  registry. The server process never starts Python: validation uses
+  schemas fetched from the daemons at startup. Requests are dispatched
+  to daemons and polled with `later`, so the event loop keeps serving.
+- **`xr_remote()`, `xr_remote_get()`**: the client. `"arrays"` format
+  by default, with rows built locally.
+- **Tests.** 47 testthat expectations pass: specs and refusals without
+  Python; pool, split, guard and server results `identical()` to
+  in-session xrdbi. `R CMD check` gives one NOTE, the deliberate
+  `:::` calls, and one WARNING from the container's missing
+  `en_US.UTF-8` locale.
+
+### Package benchmarks (`proto/remote_bench.R`)
+
+| | n = 1 | n = 2 | n = 4 |
+|---|---|---|---|
+| `xr_pool_query`, 64,800 rows | 0.012 | 0.012 | 0.012 |
+| `xr_pool_split`, 9.3M rows back (in session: 0.37) | 1.28 | 0.94 | 0.74 |
+| `xr_pool_split` with a daemon-side reduction (in session: 0.86) | 1.09 | 0.69 | **0.39** |
+
+The split now costs about 0.1 s more than the prototype, for planning on
+a daemon. All results are `identical()`, including a subset selection
+split against in-session.
+
+| `xr_serve`, concurrent requests | 1 daemon | 4 daemons |
+|---|---|---|
+| local 9.3M-cell `/arrays` (37 MB): 1 request / 4 at once | 0.56 / 1.19 | 0.59 / 1.06 |
+| local 64,800-cell step: 1 request / 16 at once | 0.010 / 0.056 | 0.008 / 0.036 |
+| **ERA5 24-hour box: 1 request / 4 at once** (in session, 1 request: 0.20) | 0.19 / 0.77 | 0.18 / **0.38** |
+
+An ERA5 box fetched through the client was `identical()` to in-session
+`dbGetQuery()`.
+
+**What this means:**
+
+- **The server adds nothing per request on cloud data.** One ERA5 box
+  takes 0.18 s through the server, against 0.20 s in session.
+- **Daemons behind the server help when reading dominates.** 4
+  concurrent ERA5 requests are 2× faster with 4 daemons.
+- **They don't help when results are large and reads are cheap.** With
+  4 concurrent 37 MB local responses, the time goes into moving bytes
+  through the single server process: receiving each result from a
+  daemon, then sending it over HTTP. A trace showed requests dispatched
+  together and daemons working in parallel. The pool alone, without
+  HTTP, did scale (4 jobs: 0.92 s to 0.42 s).
+- Removing that limit would take several front-end processes, or
+  daemons writing responses directly, which nanonext doesn't offer for
+  HTTP today.
+
+### Gotchas found while building it
+
+- **Cold daemons cost about 2 s each on their first request.** The
+  first version of `xr_serve()` warmed only the daemon that read the
+  schemas, so the first concurrent requests on the other daemons took
+  2.5–3 s each, which looked like a concurrency bug. `xr_serve()` now
+  warms every daemon with `everywhere()`, including the pyarrow import.
+- **`handler_stream()` is about 2× slower than `handler()` for large
+  bodies** (0.17 s vs 0.08 s for 37 MB). It is still the only way to
+  reply after a daemon finishes without blocking the event loop.
+- **Connection specs travel as R values.** Python objects such as
+  `reticulate::dict()` do not survive serialisation to a daemon, so
+  `storage_options` is passed as a named list and converted on the
+  daemon.
+
 ## Files
 
 - `proto/common.R`: files, queries and the timer, shared by the scripts.
@@ -362,3 +483,6 @@ compile to the JSON spec instead.
   HTTP prototype (about 145 + 110 lines, over the ~100-line target
   because of validation, three response formats and the tests).
 - `proto/make_synth.py`: writes the near-guard test file.
+- `proto/cloud.R`: ERA5 on Google Cloud, in session vs mirai daemons.
+- `proto/remote_bench.R`: benchmarks for the xrdbi.remote package.
+- `xrdbi.remote/`: the companion package (R/, inst/python/, tests/).

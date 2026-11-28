@@ -1,0 +1,35 @@
+Package: xrdbi.remote
+Title: Remote and Parallel Transports for 'xrdbi'
+Version: 0.0.0.9000
+Authors@R: person("xrdbi transports experiment", role = c("aut", "cre"),
+    email = "noreply@example.com")
+Description: Runs 'xrdbi' queries away from the main R session. A pool
+    of 'mirai' daemons each holds its own 'xrdbi' connection, opened
+    lazily from a connection spec carried by every task, so daemons that
+    restart or join later need no setup. Large selections split across
+    the pool along storage chunks. A 'nanonext' HTTP server exposes a
+    registry of datasets to clients that send structured, validated
+    selections (never Python), with the size guard enforced on the
+    server and work dispatched to the pool, and answers in Arrow IPC.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+Depends: R (>= 4.1.0)
+Imports:
+    DBI,
+    jsonlite,
+    later,
+    mirai (>= 2.0.0),
+    nanoarrow,
+    nanonext (>= 1.8.0),
+    reticulate,
+    rlang,
+    vctrs,
+    xrdbi
+Suggests:
+    testthat (>= 3.0.0),
+    processx
+Config/testthat/edition: 3
+SystemRequirements: Python with 'xarray' and 'pyarrow' on every daemon
+    (pyarrow only for the server's arrays format).
+Config/roxygen2/version: 8.1.1
