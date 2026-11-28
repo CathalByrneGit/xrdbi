@@ -1,10 +1,11 @@
 # xrdbi transports experiment: results
 
 Can xrdbi queries run somewhere other than the main R session, with the
-DBI interface unchanged? On one machine, yes. Two prototypes, one using
-**mirai** daemons and one using **mizu** shared memory, returned results
-`identical()` to plain reticulate for every query tested. xrdbi's
-package code was not modified.
+DBI interface unchanged? On one machine, yes. Three prototypes returned
+results `identical()` to plain reticulate for every query tested:
+**mirai** daemons, **mizu** shared memory, and a **nanonext** HTTP server
+that takes structured, validated requests. xrdbi's package code was not
+modified.
 
 ## Setup
 
@@ -12,8 +13,8 @@ package code was not modified.
 |---|---|
 | Machine | 4 vCPU Intel Xeon @ 2.30 GHz, 15 GB RAM, Ubuntu 24.04 (cloud container) |
 | R | 4.3.3 |
-| R packages | xrdbi 0.0.1.9038 (commit `b0a5157`), DBI 1.3.0, dplyr 1.2.1, reticulate 1.47.0, mirai 2.7.4, nanonext 1.10.4, mizu 0.1.1, vctrs 0.7.3 |
-| Python | 3.13.18; xarray 2026.9.0, netCDF4 1.7.5.1.post1, numpy 2.5.3, pandas 3.0.5, pymizu 0.1.1 |
+| R packages | xrdbi 0.0.1.9038 (commit `b0a5157`), DBI 1.3.0, dplyr 1.2.1, reticulate 1.47.0, mirai 2.7.4, nanonext 1.10.4, mizu 0.1.1, vctrs 0.7.3, nanoarrow 0.9.0, later 1.4.8, jsonlite 2.0.0, processx 3.10.0 |
+| Python | 3.13.18; xarray 2026.9.0, netCDF4 1.7.5.1.post1, numpy 2.5.3, pandas 3.0.5, pymizu 0.1.1, pyarrow 26.0.1 |
 | Python env | system Python, `RETICULATE_PYTHON=/usr/local/bin/python3` in `~/.Renviron` (so each daemon picks up the same interpreter) |
 
 ### Data and queries
@@ -40,6 +41,7 @@ python3 make_synth.py         # writes data/synth.nc
 Rscript baseline.R            # writes data/baseline.rds (the reference results)
 Rscript mirai.R               # n = 1, 2, 4 daemons; checks identical() against the baseline
 Rscript mizu/client.R         # one pymizu peer; checks identical() against the baseline
+Rscript nanonext/client.R     # starts nanonext/server.R (HTTP, then HTTPS) and queries it
 ```
 
 ## Timings
@@ -206,25 +208,148 @@ type mapping.
 - Parallel mizu (a `mizu_pool()` of Python workers) and a mizu ↔ mirai
   combination were not tried.
 
-## NNG / HTTP (design notes only, not built)
+## nanonext: an HTTP server over structured requests
 
-- A nanonext `http_server()` (or pynng on the Python side) exposes
-  datasets by ID, never by path:
-  - `GET /datasets`
-  - `GET /datasets/{id}` for the schema: the output of `dbListTables`
-    and `dbListFields`
-  - `POST /datasets/{id}/query` with
-    `{var, sel: {dim: value | [lo, hi]}, isel, method}`, which is
-    `xr_query()` without `tail`.
-- The server validates every name against the Dataset and every value
-  by type. It sizes the request with xrdbi's guard **server-side**
-  before reading, and returns either an Arrow IPC stream or the raw
-  arrays (values plus 1-D coordinates, so the client builds rows as
-  xrdbi does). Long reads can stream chunk by chunk over SSE or
-  WebSocket, aligned to `xr_chunks()`.
-- The server needs TLS, authentication, per-client cell and time quotas,
-  and a timeout. dplyr verbs are compiled to the structured spec on the
-  client and never to source code.
+This was originally planned as design notes only, but was built at the
+user's request. `proto/nanonext/server.R` is a separate R process. It
+holds xrdbi connections and serves them with nanonext's `http_server()`.
+`proto/nanonext/client.R` starts it and queries it with `ncurl()`.
+
+**What the client sends.** Clients never send Python, and never send a
+path. They POST JSON in the shape of `xr_query()`:
+
+```json
+{"dataset": "trmm", "var": "pcp",
+ "sel": {"latitude": -15.125, "longitude": -75.125}, "method": "nearest"}
+```
+
+**What the server checks before reading anything:**
+
+- a bearer token (401 if missing);
+- the dataset ID against a server-side registry (404 if unknown);
+- the variable against the Dataset's data variables, and each dimension
+  against that variable's dimensions;
+- the values by type: one or two finite numbers, ISO times or
+  non-negative integers;
+- `method`, which must be `"nearest"`;
+- a body limit of 64 KB.
+
+The statement is then compiled by xrdbi's own `xr_query()`, and the
+cell guard is applied **server-side, per dataset**. The registry has a
+`synth_strict` entry, the same file with a 1M-cell limit.
+
+**Endpoints:**
+
+| endpoint | what it returns |
+|---|---|
+| `POST /query` | the long-form rows, as one Arrow IPC stream (nanoarrow) |
+| `POST /arrays` | the selection's coordinates and values as separate Arrow IPC frames, encoded by pyarrow next to the data; the client builds rows with `rep()`, as xrdbi does |
+| `POST /stream` | rows in chunk-aligned blocks (16 storage chunks per frame, planned with `xr_chunks()`) over chunked transfer encoding (`handler_stream()`), so the server never holds the whole result |
+| `GET /datasets` | the schema: dims and variables per dataset |
+
+### Timings
+
+All on loopback (127.0.0.1), median elapsed seconds, two runs agreed
+within about 10%. The baseline is in-session reticulate.
+
+| | reticulate | `/query` (rows) | `/arrays` | `/stream` |
+|---|---|---|---|---|
+| server startup (Rscript, xrdbi, Python, 4 opens) | 0.47 | 2.1 | n/a | n/a |
+| `single` | 0.007 | 0.021 | **0.007** | n/a |
+| `small` / `small2` | 0.006 / 0.005 | 0.017 / 0.016 | n/a | n/a |
+| `step` (64,800 rows) | 0.008 | 0.033 | n/a | n/a |
+| `large` (9.3M rows) | **0.368** | 2.60 | **0.81** | 4.8–5.6 |
+| `large` bytes on the wire | n/a | 299 MB | **37 MB** | 299 MB in 9 frames |
+| `large` over HTTPS (self-signed TLS) | n/a | 4.6 | 1.21 | n/a |
+| 16 one-step requests, one at a time / all in flight (`ncurl_aio`) | 0.10 (in session) | 0.33 / 0.22 | n/a | n/a |
+
+**Correct results:** all 12 checks were `identical()` to the baseline:
+5 queries × 2 formats, plus `/stream` and TLS.
+
+**Refusals:** every request below was refused before any data was read.
+
+| request | status |
+|---|---|
+| no token | 401 |
+| `/etc/passwd` as the dataset | 404 |
+| injection through the variable name | 400 |
+| injection through a dimension name | 400 |
+| injection through an ISO time value | 400 |
+| injection through `method` | 400 |
+| a raw statement (`ds.pcp`) as the body | 400 |
+| whole variable on `synth_strict` | 413 on both `/query` and `/arrays` |
+| first 10 steps on `synth_strict` (648,000 cells, under the limit) | 200 |
+
+### Reading the numbers
+
+- **Bytes dominate, so send arrays, not rows.** The long form repeats
+  every coordinate on every row. The 9.3M-row answer is 299 MB as rows
+  but 37 MB as arrays: float32 values plus three short coordinate
+  vectors. `/arrays` is 3.2× faster than `/query` (0.81 s vs 2.6 s),
+  within about 2× of in-session reticulate, over a real protocol.
+- **Where the 2.6 s for rows goes:**
+  - about 0.37 s: xrdbi building the frame;
+  - about 0.68 s: Arrow encoding;
+  - about 0.7 s: HTTP transfer;
+  - about 0.4 s: decoding in the client;
+  - the rest: copies.
+- **TLS costs scale with bytes.** It adds about 2 s on 299 MB and
+  0.4 s on 37 MB, which is another reason to send arrays.
+- **Per-request overhead is 10–25 ms for rows** (xrdbi, a temp file for
+  Arrow, and HTTP), and about 1 ms for `/arrays` on a single value.
+- **The server is single-threaded.** It runs R's event loop, so
+  concurrent requests queue: 16 requests in flight were only 1.5×
+  faster than sequential, and that gain came from overlapping the
+  client's decoding. Putting mirai daemons behind the HTTP front end
+  would fix this, and fits the transport idea: nanonext as the
+  network-facing layer, mirai as the workers.
+- **The chunk-aligned stream works and is correct, but is slow here**
+  (about 5 s). Each block is a separate query and encode, and the client
+  waits for the whole body. `ncurl()` doesn't hand over frames as they
+  arrive. Its value is bounded server memory and early first bytes, not
+  speed. A WebSocket or an incremental reader would make it useful
+  client-side.
+
+### Gotchas
+
+- **Lazy evaluation hid the error statuses.** My 401 and 404 errors were
+  raised while R lazily evaluated an argument inside `dbGetQuery()`'s S4
+  dispatch. That re-wraps the condition as "error in evaluating the
+  argument 'conn'…", losing its class, so everything became 400. Forcing
+  the validated spec before any DBI call fixed it.
+- **reticulate does not convert Python `bytes` to an R raw vector.** It
+  stays a Python object, and the response body went out empty, with no
+  error. Returning a `bytearray` converts (about 0.24 s per 100 MB).
+- **Encoding Arrow into a growing `rawConnection` is slow.** It took
+  1.66 s for 299 MB. Writing to a temp file and reading it back took
+  0.68 s and gave the same bytes.
+- **Nanosecond timestamps trigger warnings.** Arrow `timestamp[ns]`
+  values read into R give "may have incurred loss of precision"
+  warnings. Sending microseconds when that is lossless keeps the values
+  exact with no warning.
+- **Classed values can't cross HTTP.** The JSON request is the whole
+  contract, and anything classed (POSIXct, factors) must become a
+  documented wire type. Here, times are ISO strings in requests and
+  Arrow `timestamp[us, UTC]` in responses.
+- **The response header shows the compiled statement.** The server sets
+  `X-Xrdbi-Statement` to the compiled statement. That helps debugging,
+  but a production server might not want to reveal it.
+
+### Security notes, beyond the prototype
+
+The prototype shows the core rule holds: no client text reaches Python
+except as validated names and typed values. A real deployment would
+still need:
+
+- per-client quotas on cells, bytes and requests;
+- request timeouts, since a slow cloud read ties up the single thread;
+- TLS with real certificates;
+- logging of the compiled statements;
+- running the server as an unprivileged user with read-only data.
+
+Accepting `tail` (arbitrary method chains) or dplyr-compiled
+statements over the network would break the rule. dplyr would need to
+compile to the JSON spec instead.
 
 ## Files
 
@@ -233,4 +358,7 @@ type mapping.
 - `proto/mirai.R`: the mirai prototype (71 lines).
 - `proto/mizu/worker.py` and `proto/mizu/client.R`: the mizu prototype
   (53 + 54 lines).
+- `proto/nanonext/server.R` and `proto/nanonext/client.R`: the nanonext
+  HTTP prototype (about 145 + 110 lines, over the ~100-line target
+  because of validation, three response formats and the tests).
 - `proto/make_synth.py`: writes the near-guard test file.

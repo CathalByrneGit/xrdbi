@@ -5,14 +5,16 @@
 ## Summary
 
 Today xrdbi reaches xarray in exactly one way: reticulate embeds Python
-in the R session. I prototyped two alternatives (code linked below) to
+in the R session. I prototyped three alternatives (code linked below) to
 see whether the DBI and dplyr interface could stay the same while the
 xarray work runs elsewhere:
 
 - **mirai** daemons, with xrdbi used as it is today;
-- **mizu**, a shared-memory channel to a pymizu Python peer.
+- **mizu**, a shared-memory channel to a pymizu Python peer;
+- **nanonext**, an HTTP server (`http_server()`) that takes structured,
+  validated selections and returns Arrow.
 
-Both returned results `identical()` to plain reticulate for every query
+All three returned results `identical()` to plain reticulate for every query
 tested. This issue proposes making the transport a pluggable layer, and
 asks whether that layer belongs inside xrdbi or in a companion package.
 
@@ -62,6 +64,50 @@ doubles stay doubles. The catch is that the client had to re-implement
 the row building, because xrdbi has no seam where the Python side can be
 swapped. That seam is the main ask of this issue.
 
+## Evidence: nanonext HTTP over structured selections
+
+A separate R process holds the xrdbi connections and serves them with
+nanonext's `http_server()`.
+
+**What crosses the wire.** Clients POST JSON shaped like `xr_query()`:
+`{dataset, var, sel, isel, method}`. Datasets are IDs in a server-side
+registry, never paths.
+
+**What the server does before reading:**
+
+- checks a bearer token;
+- validates the variable and dimension names against the Dataset, and
+  every value by type;
+- compiles the statement with `xr_query()` (no client text ever reaches
+  Python);
+- applies the cell guard server-side, with a limit per dataset.
+
+Every hostile request in the test set was refused before any data was
+read: a missing token (401), a path given as the dataset (404),
+injections through the variable, dimension, value and `method` (400), a
+raw statement as the body (400), and over-guard reads (413).
+
+Over loopback, all responses were `identical()` to reticulate, including
+over HTTPS:
+
+| 9.3M-row slab | time | bytes |
+|---|---|---|
+| reticulate, in session | 0.37 s | n/a |
+| `/query`: long-form rows as Arrow IPC | 2.6 s | 299 MB |
+| `/arrays`: coordinates and values as Arrow, rows built client-side with `rep()` | **0.81 s** | **37 MB** |
+| `/arrays` over TLS | 1.2 s | 37 MB |
+| `/stream`: chunk-aligned blocks over chunked transfer encoding | about 5 s | 299 MB |
+
+Small requests take 7–30 ms. Two lessons:
+
+- **Over a network, bytes are everything.** The long form repeats every
+  coordinate per row, so shipping arrays and building rows on the
+  client, as xrdbi already does in-session, is 8× smaller and 3×
+  faster. That makes `arrays(selection)` the right transport primitive.
+- **One server process handles one request at a time,** because it runs
+  R's event loop. mirai workers behind a nanonext front end is the
+  natural combination.
+
 ## Proposal
 
 A small transport interface that the connection holds. Roughly, it
@@ -82,8 +128,9 @@ stay in R and be shared by all transports. The transports could be:
    connection;
 3. **mizu**: a same-machine Python peer or pool returning zero-copy
    arrays and Arrow;
-4. **NNG/HTTP**: a nanonext `http_server()` or pynng service. This is
-   for later, and it only accepts structured selections.
+4. **NNG/HTTP**: a nanonext `http_server()` front end, prototyped here,
+   that only accepts structured selections. It could be backed by mirai
+   workers for concurrency.
 
 The selection that crosses a transport should be the structured spec
 (`vars`, `sel`, `isel`, `method`), which `xr_query()` already takes and
@@ -123,8 +170,10 @@ as part of daemon startup.
 
 ### Types
 
-The reticulate and mizu paths agreed exactly here. Edge cases still to
-check:
+The reticulate, mizu and nanonext (Arrow) paths agreed exactly here.
+Over HTTP the wire types need defining: ISO strings for times in
+requests, and Arrow `timestamp[us, UTC]` in responses. Nanosecond
+timestamps trigger precision warnings in R. Edge cases still to check:
 
 - cftime and non-standard calendars;
 - string, bytes and object coordinates;
@@ -140,7 +189,10 @@ Classed result columns need their package loaded in the session: the
 The design notes already list "streaming fetch aligned to chunks" as
 future work. Transports make this more pressing, because a remote fetch
 of 10M rows is dominated by transfer. `dbFetch(n)` over chunk blocks
-from `xr_chunks()` fits naturally.
+from `xr_chunks()` fits naturally. The nanonext prototype streams
+chunk-aligned Arrow blocks with `handler_stream()`. It is correct and
+bounds server memory, but the client still waited for the whole body,
+so the next step is a WebSocket or an incremental reader.
 
 ### Overlap with existing tools
 
@@ -175,8 +227,13 @@ exports the array-to-rows renderer plus the guard.
    reconnect, and chunk-split fetch.
 3. Write a mizu transport: a pymizu worker and a `mizu_pool()` for
    parallel reads.
-4. Design notes, then a prototype, for an NNG/HTTP transport over the
-   structured spec, or as an xpublish client.
+4. Grow the nanonext prototype into an NNG/HTTP transport:
+   - `/arrays` as the default response;
+   - mirai workers behind it;
+   - quotas and timeouts;
+   - dplyr compiling to the JSON spec.
+
+   Compare it with being an xpublish client.
 
 Prototype code, timings and versions: `proto/` and `RESULTS.md` on the
 experiment branch.
