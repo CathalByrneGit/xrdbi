@@ -248,7 +248,10 @@ A working draft of (b) is in `xrdbi.remote/` on the experiment branch:
   there is no setup step and reconnects need no special handling;
 - `xr_serve()`: a nanonext front end over the pool, with a registry,
   validation and per-dataset guards;
-- `xr_remote_get()`: the client.
+- `xr_remote_get()`: the client;
+- `xr_mizu()`: a same-machine pool of Python workers over shared memory.
+  9.3M values arrive in R in about 0.04 s, and rows are identical to
+  `dbGetQuery()`.
 
 Its only workaround for missing upstream pieces is a copy of the
 arrays-to-rows renderer.
@@ -259,8 +262,10 @@ arrays-to-rows renderer.
    arrays from any source.
 2. Review the mirai transport, already drafted in xrdbi.remote: a pool,
    lazy per-daemon connections, and chunk-split fetch and reduce.
-3. Write a mizu transport: a pymizu worker and a `mizu_pool()` for
-   parallel reads.
+3. Review the mizu transport, drafted in xrdbi.remote. Its gaps would
+   close if xrdbi accepted arrays from a transport: today mizu workers
+   use xarray directly, without xrdbi's parameters, dplyr or chunk
+   maps.
 4. The NNG/HTTP transport, drafted in xrdbi.remote with `/arrays` as
    the default response and mirai workers behind it, still needs:
    - quotas and timeouts;

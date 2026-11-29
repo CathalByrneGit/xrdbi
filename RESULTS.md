@@ -6,8 +6,8 @@ results `identical()` to plain reticulate for every query tested:
 **mirai** daemons, **mizu** shared memory, and a **nanonext** HTTP server
 that takes structured, validated requests. The same held against cloud
 data (ERA5 zarr on Google Cloud). The mirai and nanonext pieces are now
-a small companion package, [`xrdbi.remote/`](xrdbi.remote/), with 47
-passing tests. xrdbi's package code was not modified.
+a small companion package, [`xrdbi.remote/`](xrdbi.remote/), with 70
+passing tests. The package now has a mizu transport as well. xrdbi's package code was not modified.
 
 ## Setup
 
@@ -46,6 +46,7 @@ Rscript mizu/client.R         # one pymizu peer; checks identical() against the 
 Rscript nanonext/client.R     # starts nanonext/server.R (HTTP, then HTTPS) and queries it
 Rscript cloud.R               # ERA5 on Google Cloud: in session vs mirai n = 1, 2, 4, 8 (~4 GB download)
 R CMD INSTALL ../xrdbi.remote && Rscript remote_bench.R   # the package: pool, server, cloud server (~2 GB)
+Rscript mizu_bench.R          # the package's mizu transport (local file)
 ```
 
 ## Timings
@@ -414,7 +415,9 @@ into a package. See its README for usage.
   to daemons and polled with `later`, so the event loop keeps serving.
 - **`xr_remote()`, `xr_remote_get()`**: the client. `"arrays"` format
   by default, with rows built locally.
-- **Tests.** 47 testthat expectations pass: specs and refusals without
+- **`xr_mizu()`, `xr_mizu_query()`, `xr_mizu_arrays()`,
+  `xr_mizu_split()`**: the mizu transport, described below.
+- **Tests.** 70 testthat expectations pass: specs and refusals without
   Python; pool, split, guard and server results `identical()` to
   in-session xrdbi. `R CMD check` gives one NOTE, the deliberate
   `:::` calls, and one WARNING from the container's missing
@@ -457,7 +460,66 @@ An ERA5 box fetched through the client was `identical()` to in-session
   daemons writing responses directly, which nanonext doesn't offer for
   HTTP today.
 
+### mizu transport (`proto/mizu_bench.R`)
+
+**How it works.** `xr_mizu()` starts a mizu pool of pymizu Python
+workers. Tasks are `mizu_call(.source = ...)` calls into the package's
+Python helper.
+
+- Each worker opens the Dataset with xarray on its first task and caches
+  it in a module global, keyed by the connection spec. This is the same
+  lazy design as the mirai pool, and works because a worker's Python
+  process survives between tasks.
+- Results are dicts of numpy arrays. Values travel as float64, so they
+  arrive in R as numeric vectors from shared memory.
+- The host R session never starts Python. Unlike the earlier mizu
+  prototype, the row building is the package's shared `render_rows()`.
+
+| local file, median seconds | in session (reticulate) | mizu n = 1 | mizu n = 4 |
+|---|---|---|---|
+| startup | 0.47 | 0.98 | 1.06 |
+| 64,800-row step | 0.008 | 0.005 | 0.005 |
+| 9.3M values + coordinates, arrays only | n/a | **0.040** | 0.139 ¹ |
+| 9.3M rows | 0.37 | 0.38 | 0.36 |
+| 9.3M rows, split into blocks | n/a | 0.45 | 0.41 |
+| 16 one-step selections, arrays: one after another / submitted together | 0.10 (rows, in session) | 0.025 / 0.020 | 0.032 / **0.010** |
+
+¹ The arrays-only figure varied between 0.04 and 0.14 s across runs;
+the workers' pages may or may not already be resident.
+
+All 9 results were `identical()` to the baseline, including the split.
+
+**What this means:**
+
+- **The fastest way to move a big selection into R on one machine.**
+  The 9.3M values arrive in 0.04 s, against 0.48 s through mirai
+  serialisation and 0.81 s through HTTP arrays.
+- **Rows still cost what they cost.** Building 9.3M rows takes the same
+  time as in session (about 0.37 s), so mizu pays off when the consumer
+  wants arrays (rasters, numerical work), not rows.
+- **Splitting doesn't help on fast local reads.** Row building dominates
+  there. Many small requests across workers are 3× faster than
+  submitting them one at a time, and 10× faster than in-session.
+- **mizu bypasses xrdbi on the workers.** That means no parameters, no
+  dplyr and no `xr_chunks()` alignment for the split, which cuts evenly.
+  An xrdbi that exported its renderer and accepted arrays from a
+  transport would close this gap.
+
 ### Gotchas found while building it
+
+- **Column order depends on Dataset vs DataArray.** xarray's long form
+  puts a Dataset's variable *before* its non-dimension coordinates, and
+  a DataArray's value last. `ds[['tas']].isel(lon=0)` (a Dataset with a
+  scalar `lon`) failed the identity test until the arrays format
+  recorded which kind the statement returned. The fix covers both the
+  mizu transport and the server's `/arrays` endpoint, which had the same
+  latent bug.
+- **Absent arguments aren't bound in `mizu_call(.source = ...)`.** It
+  binds named arguments as names in a fresh namespace, so an optional
+  argument left out (an R `NULL`) is simply undefined. The source reads
+  them with `globals().get()`.
+- **mizu delivers Python lists of strings and nested scalars as R
+  lists,** so names and shapes are `unlist()`ed on arrival.
 
 - **Cold daemons cost about 2 s each on their first request.** The
   first version of `xr_serve()` warmed only the daemon that read the
@@ -485,4 +547,5 @@ An ERA5 box fetched through the client was `identical()` to in-session
 - `proto/make_synth.py`: writes the near-guard test file.
 - `proto/cloud.R`: ERA5 on Google Cloud, in session vs mirai daemons.
 - `proto/remote_bench.R`: benchmarks for the xrdbi.remote package.
+- `proto/mizu_bench.R`: benchmarks for the package's mizu transport.
 - `xrdbi.remote/`: the companion package (R/, inst/python/, tests/).

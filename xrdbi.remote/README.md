@@ -18,6 +18,12 @@ The package has three parts:
   applies each dataset's size guard, and answers in Arrow IPC.
 - **`xr_remote()`** and **`xr_remote_get()`**: the client. It returns
   the same data frame `dbGetQuery()` would.
+- **`xr_mizu()`**: a same-machine pool of Python workers over shared
+  memory ([mizu](https://github.com/shikokuchuo/mizu) and pymizu).
+  - `xr_mizu_arrays()` returns coordinates and values straight from
+    shared memory.
+  - `xr_mizu_query()` and `xr_mizu_split()` return rows.
+  - This R session never starts Python.
 
 It came out of a transports experiment. Measurements are in
 [`RESULTS.md`](../RESULTS.md) and the proposal is in
@@ -51,6 +57,22 @@ connection spec, and a daemon opens the connection on its first task and
 keeps it after that. A daemon that restarts, or joins through
 `daemons = list(url = ..., remote = ...)`, needs no setup step.
 Connections never leave the daemons.
+
+## A mizu pool (same machine, shared memory)
+
+```r
+m <- xr_mizu("data/synth.nc", n = 4)              # Python workers, xarray opened lazily
+a <- xr_mizu_arrays(m, "ds.tas")                  # 9.3M values + coordinates: ~0.04-0.14 s
+rows <- xr_mizu_query(m, "ds.tas")                # rows built in R, identical to dbGetQuery()
+xr_mizu_close(m)
+```
+
+**What a mizu statement can be.** Statements are your own Python, as
+with a local xrdbi connection: a mizu pool has no network. Each must
+evaluate to one variable.
+
+**Requirements.** The workers need Python with pymizu, numpy and
+xarray. mizu is experimental, so it is only a suggested package.
 
 ## A server and a client
 
@@ -118,6 +140,11 @@ xrdbi is the one upstream change this package would like.
 
 **Python on every daemon.** Every daemon needs Python with xarray, and
 pyarrow as well for the server's arrays format.
+
+**mizu only partly integrates with xrdbi.** mizu workers use xarray
+directly, not xrdbi, so they have no xrdbi parameters, dplyr or
+`xr_chunks()`. The mizu split cuts the first dimension evenly rather
+than along storage chunks.
 
 **The `:::` calls are deliberate.** Code sent to daemons calls this
 package's internals by namespace, so the package must be installed

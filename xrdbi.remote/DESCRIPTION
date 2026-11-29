@@ -11,6 +11,8 @@ Description: Runs 'xrdbi' queries away from the main R session. A pool
     registry of datasets to clients that send structured, validated
     selections (never Python), with the size guard enforced on the
     server and work dispatched to the pool, and answers in Arrow IPC.
+    On one machine, a 'mizu' pool of Python workers returns selections
+    over shared memory as zero-copy arrays.
 License: MIT + file LICENSE
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
@@ -27,6 +29,7 @@ Imports:
     vctrs,
     xrdbi
 Suggests:
+    mizu,
     testthat (>= 3.0.0),
     processx
 Config/testthat/edition: 3

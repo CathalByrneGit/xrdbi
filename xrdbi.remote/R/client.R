@@ -61,13 +61,25 @@ xr_arrays_to_rows <- function(x) {
   fr <- split_frames(x)
   m <- jsonlite::fromJSON(rawToChar(fr[[1]]))
   col <- function(b) as.data.frame(nanoarrow::read_nanoarrow(b))[[1]]
-  shape <- as.numeric(m$shape); n <- prod(shape); out <- list()
-  for (k in seq_along(m$order)) {
-    nm <- m$order[k]; v <- col(fr[[k + 1L]]); i <- match(nm, m$dims)
+  cn <- setdiff(m$order, m$var)
+  coords <- stats::setNames(lapply(seq_along(cn), function(k) col(fr[[k + 1L]])), cn)
+  render_rows(m$var, m$dims, m$shape, m$order, coords, col(fr[[length(fr)]]))
+}
+
+## arrays -> xarray's long form, columns in `order` (which names the
+## variable itself: a DataArray's value comes last, a Dataset's before its
+## non-dimension coordinates); coordinates repeated with rep(), values flat
+## in C order. Shared by the HTTP client and the mizu transport.
+render_rows <- function(var, dims, shape, order, coords, values) {
+  dims <- unlist(dims); order <- unlist(order)
+  if (!var %in% order) order <- c(order, var)
+  shape <- as.numeric(unlist(shape)); n <- prod(shape); out <- list()
+  for (nm in order) {
+    if (nm == var) { out[[var]] <- values; next }
+    v <- coords[[nm]]; i <- match(nm, dims)
     out[[nm]] <- if (is.na(i)) rep(v, n) else
       rep(rep(v, each = prod(shape[-seq_len(i)])), times = prod(shape[seq_len(i - 1)]))
   }
-  out[[m$var]] <- col(fr[[length(fr)]])
   as.data.frame(out, check.names = FALSE)
 }
 

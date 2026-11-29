@@ -18,3 +18,10 @@ ds.to_netcdf(r'%s', encoding={'tas': {'chunksizes': (1, 20, 30)}})
 ", f))
   f
 }
+
+has_pymizu <- function() {
+  requireNamespace("mizu", quietly = TRUE) && nzchar(Sys.which("python3")) &&
+    identical(suppressWarnings(system2("python3", c("-c", shQuote("import pymizu, xarray")),
+                                       stdout = FALSE, stderr = FALSE)), 0L)
+}
+skip_if_no_mizu <- function() skip_if_not(has_pymizu(), "needs mizu and python3 with pymizu and xarray")
